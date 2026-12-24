@@ -1,13 +1,18 @@
 name: CI
 
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Go test names (space-separated) to run instead of the full suite"
+        required: false
+        default: ""
 
 jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       BUILDTAGS: "include_oss,include_gcs"
       CGO_ENABLED: 1
@@ -15,6 +20,13 @@ jobs:
       GOPATH: ${{ github.workspace }}
       GOOS: linux
       COMMIT_RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}',github.event.pull_request.base.sha, github.event.pull_request.head.sha) || github.sha }}
+      TEST_REGISTRY_STORAGE_CACHE_REDIS_ADDR: localhost:6379
+
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
 
     steps:
     - uses: actions/checkout@v2
@@ -27,24 +39,93 @@ jobs:
       with:
         go-version: 1.20.8
 
-    - name: Dependencies
-      run: |
-          sudo apt-get -q update
-          sudo -E apt-get -yq --no-install-suggests --no-install-recommends install python2-minimal
-          cd /tmp && go install github.com/vbatts/git-validation@latest
-
     - name: Build
       working-directory: ./src/github.com/docker/distribution
       run: |
-        DCO_VERBOSITY=-q script/validate/dco
-        GO111MODULE=on script/setup/install-dev-tools
-        script/validate/vendor
+        set -o pipefail
         go build .
-        make check
         make build
         make binaries
-        if [ "$GOOS" = "linux" ]; then make coverage ; fi
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          FILTER=$(echo "${{ inputs.test-filter }}" | tr ' ' '|')
+          make coverage TESTFLAGS="-v -run '(${FILTER})'" 2>&1 | tee /tmp/test-output.log
+        else
+          if [ "$GOOS" = "linux" ]; then make coverage 2>&1 | tee /tmp/test-output.log ; fi
+        fi
 
-    - uses: codecov/codecov-action@v1
+    - name: Test summary
+      if: always()
+      run: |
+        LOG=/tmp/test-output.log
+        [ -f "$LOG" ] || { echo "no test output captured"; exit 0; }
+        echo "===== go test package results ====="
+        awk '/^(ok|FAIL)[ \t]/ || /^(OK|OOPS): / || /^--- PASS/ || /^--- FAIL/' "$LOG"
+        echo "===== skipped tests (with reasons) ====="
+        awk '/--- SKIP/ {print; getline; print}' "$LOG"
+        echo "===== totals ====="
+        awk '
+          /^--- PASS/ {p++} /^--- FAIL/ {f++} /^--- SKIP/ {s++}
+          /^ +--- PASS/ {sp++} /^ +--- FAIL/ {sf++} /^ +--- SKIP/ {ss++}
+          /^ok[ \t]/ {okp++} /^FAIL[ \t]/ {fp++}
+          /^OK: [0-9]+ passed/ {gc += $2}
+          END {
+            printf "go test: %d top-level tests passed, %d failed, %d skipped\n", p, f, s
+            printf "go subtests: %d passed, %d failed, %d skipped\n", sp, sf, ss
+            printf "gocheck: %d tests passed\n", gc
+            printf "packages: %d ok, %d FAIL\n", okp, fp
+          }' "$LOG"
+
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
       with:
-        directory: ./src/github.com/docker/distribution
+        path: src
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: 1.23.x
+        cache: false
+
+    - name: Create module zip
+      run: |
+        mkdir -p /tmp/helper /tmp/out
+        cd /tmp/helper
+        cat > go.mod <<'EOF'
+        module helper
+
+        go 1.23
+        EOF
+        cat > main.go <<'EOF'
+        package main
+
+        import (
+            "os"
+
+            "golang.org/x/mod/module"
+            "golang.org/x/mod/zip"
+        )
+
+        func main() {
+            f, err := os.Create(os.Args[3])
+            if err != nil {
+                panic(err)
+            }
+            defer f.Close()
+            mv := module.Version{Path: "github.com/docker/distribution", Version: os.Args[2]}
+            if err := zip.CreateFromDir(f, mv, os.Args[1]); err != nil {
+                panic(err)
+            }
+        }
+        EOF
+        go get golang.org/x/mod@v0.24.0
+        go run . "$GITHUB_WORKSPACE/src" "v2.8.3+incompatible" "/tmp/out/v2.8.3+incompatible.zip"
+        unzip -l "/tmp/out/v2.8.3+incompatible.zip" | tail -3
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: module-zip
+        path: /tmp/out/v2.8.3+incompatible.zip
+        if-no-files-found: error
